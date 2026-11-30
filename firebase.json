@@ -11,23 +11,8 @@
     ],
     "redirects": [
       {
-        "source": "/api/report",
-        "destination": "https://swanchanger.swanwings.workers.dev/api/report",
-        "type": 302
-      },
-      {
-        "source": "/api/community/:path*",
-        "destination": "https://swanchanger.swanwings.workers.dev/api/community/:path",
-        "type": 302
-      },
-      {
-        "source": "/api/swan/manifest",
-        "destination": "https://swanchanger.swanwings.workers.dev/api/swan/manifest",
-        "type": 302
-      },
-      {
-        "source": "/api/swan/dll",
-        "destination": "https://swanchanger.swanwings.workers.dev/api/swan/dll",
+        "source": "/api/:path*",
+        "destination": "https://swanchanger.swanwings.workers.dev/api/:path",
         "type": 302
       },
       {
@@ -42,7 +27,12 @@
       },
       {
         "source": "/downloads/SwanChanger.exe",
-        "destination": "https://raw.githubusercontent.com/swanwings/swanchanger-store/main/public/downloads/SwanChanger.exe",
+        "destination": "https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.exe",
+        "type": 302
+      },
+      {
+        "source": "/downloads/SwanChanger.dll",
+        "destination": "https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.dll",
         "type": 302
       }
     ],

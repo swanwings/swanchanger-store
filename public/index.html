@@ -1116,7 +1116,7 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
           <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg>SHA-256 doğrulaması</li>
         </ul>
         <div class="dl-actions">
-          <a class="btn primary" id="dlLoader" href="/downloads/SwanChanger.exe" download>
+          <a class="btn primary" id="dlLoader" href="https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.exe?v=42" download>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>
             SwanChanger.exe İndir
           </a>
@@ -1499,7 +1499,9 @@ $("#queryBtn").addEventListener("click", async () => {
   res.classList.add("show");
   res.innerHTML = '<span class="muted">Sorgulanıyor…</span>';
   try {
-    const r = await fetch("/api/report?k=" + encodeURIComponent(key) + "&h=" + encodeURIComponent(hwid || "00000000000000000000000000000000"));
+    // API, Cloudflare Worker'da calisir; site web.app'te kalir (same-origin
+    // proxy Firebase'da mumkun degil -> dogrudan Worker adresine CORS'lu cagri).
+    const r = await fetch("https://swanchanger.swanwings.workers.dev/api/report?k=" + encodeURIComponent(key) + "&h=" + encodeURIComponent(hwid || "00000000000000000000000000000000"));
     const j = await r.json();
     if (!j || !j.s) {
       res.innerHTML = '<b style="color:var(--bad)">✕ Sorgulanamadı.</b>';
