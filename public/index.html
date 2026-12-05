@@ -1119,7 +1119,7 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
           <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg>SHA-256 doğrulaması</li>
         </ul>
         <div class="dl-actions">
-          <a class="btn primary" id="dlLoader" href="https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.exe?v=44" download>
+          <a class="btn primary" id="dlLoader" href="https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.exe?v=45" download>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>
             SwanChanger.exe İndir
           </a>
@@ -1144,14 +1144,14 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
       </div>
 
       <div class="dl-card reveal">
-        <div class="kv"><span>Sürüm</span><b id="ver">v44</b></div>
-        <div class="kv"><span>Boyut</span><b>16,6 MB · 16.600.576 bayt</b></div>
+        <div class="kv"><span>Sürüm</span><b id="ver">v45</b></div>
+        <div class="kv"><span>Boyut</span><b>16,6 MB · 16.598.528 bayt</b></div>
         <div class="kv"><span>Platform</span><b>Windows 10 / 11 · x64</b></div>
         <div class="kv"><span>Dosya</span><b>SwanChanger.exe</b></div>
         <div class="kv"><span>Başlatma seçeneği</span><b>-allow_third_party_software</b></div>
         <div class="sha">
           <div class="lbl"><span>Loader SHA-256</span><button class="copy" id="copySha" type="button">Kopyala</button></div>
-          <code>5355f782b62a518e2960cb4e9c8e0ceea765df1680720c036970a6c7e19bb757</code>
+          <code>0bf7b9cf72578218f59aa083321960f773f509e3973dbc8efb43d887e0643d8e</code>
         </div>
       </div>
     </div>
@@ -1485,7 +1485,7 @@ $$(".shot").forEach((shot) => {
 });
 
 /* SHA kopyala */
-const SHA = "5355f782b62a518e2960cb4e9c8e0ceea765df1680720c036970a6c7e19bb757";
+const SHA = "0bf7b9cf72578218f59aa083321960f773f509e3973dbc8efb43d887e0643d8e";
 $("#copySha").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(SHA);
