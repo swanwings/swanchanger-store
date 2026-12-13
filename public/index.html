@@ -796,6 +796,30 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
   }
 
 </style>
+
+<!-- Obsidian Prism (ayrı stil bloğu: ana <style> içinde kapanmamış @media bloğu var) -->
+<style id="prism-style">
+  /* ── Obsidian Prism: ışık yansımalı cam üçgen ── */
+  .prism-wrap{width:100%;margin:0 auto;padding:6px 0 10px}
+  .prism{position:relative;width:100%;min-height:clamp(340px,44vw,540px);border-radius:26px;overflow:hidden;border:1px solid rgba(167,139,250,.20);background:#0a0812;box-shadow:0 40px 120px -45px rgba(124,58,237,.55),inset 0 0 90px -35px rgba(167,139,250,.30);isolation:isolate;cursor:crosshair}
+  .prism-canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+  .prism-fallback{position:absolute;inset:0;display:none;background:radial-gradient(circle at 50% 44%,rgba(124,58,237,.38),rgba(167,139,250,.10) 42%,transparent 68%)}
+  .prism.no-webgl .prism-canvas{display:none}
+  .prism.no-webgl .prism-fallback{display:block}
+  .prism-brand{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:22px;pointer-events:none;text-align:center;transform:translateY(-6%)}
+  .prism-logo{position:relative;display:block;width:clamp(72px,8.5vw,102px);margin-bottom:14px;transform-style:preserve-3d;transform:rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg));transition:transform .28s cubic-bezier(.2,.8,.2,1);filter:drop-shadow(0 0 30px rgba(167,139,250,.55))}
+  .prism-logo img{width:100%;height:auto;display:block}
+  .prism-logo .prism-reflect{position:absolute;left:0;top:102%;width:100%;transform:scaleY(-1);opacity:.42;filter:blur(1px) drop-shadow(0 0 22px rgba(167,139,250,.75));-webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.95),rgba(0,0,0,.35) 45%,transparent 72%);mask-image:linear-gradient(to bottom,rgba(0,0,0,.95),rgba(0,0,0,.35) 45%,transparent 72%)}
+  .prism-title{font-size:clamp(19px,3.1vw,33px);font-weight:800;letter-spacing:.3em;text-indent:.3em;background:linear-gradient(100deg,#f8f4ff 18%,#a78bfa 38%,#7c3aed 54%,#f8f4ff 76%);background-size:250% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:prismShine 6.5s linear infinite;filter:drop-shadow(0 0 20px rgba(167,139,250,.5))}
+  @keyframes prismShine{0%{background-position:0% 50%}100%{background-position:250% 50%}}
+  .prism-sub{font-size:10.5px;letter-spacing:.34em;text-transform:uppercase;color:#9b93b5}
+  .prism-hint{position:absolute;left:0;right:0;bottom:16px;text-align:center;font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:#6f6690;pointer-events:none;padding:0 16px}
+  .prism-hint b{color:#a78bfa;font-weight:700}
+  @media (max-width:640px){
+    .prism{min-height:300px;border-radius:20px}
+    .prism-hint{font-size:9.5px;letter-spacing:.12em}
+  }
+</style>
 </head>
 <body>
 <div id="scrollProgressBar" class="scroll-progress-bar" aria-hidden="true"></div>
@@ -863,6 +887,23 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
           <span>Anında Aktivasyon</span>
         </div>
       </div>
+
+      <!-- Obsidian Prism: ışığı takip eden cam üçgen + 3D yansımalı logo -->
+      <section class="prism-wrap" aria-label="SwanChanger prizma vitrini">
+        <div class="prism" data-prism>
+          <canvas class="prism-canvas" data-prism-canvas aria-hidden="true"></canvas>
+          <div class="prism-fallback" aria-hidden="true"></div>
+          <div class="prism-brand">
+            <span class="prism-logo" aria-hidden="true">
+              <img src="/assets/shots/logo.png" alt="" width="102" height="102">
+              <img class="prism-reflect" src="/assets/shots/logo.png" alt="" width="102" height="102">
+            </span>
+            <strong class="prism-title">SWANCHANGER</strong>
+            <span class="prism-sub">Obsidian Purple &bull; CS2 Skinchanger</span>
+          </div>
+          <span class="prism-hint">Fareyi üçgenin üzerinde gezdir &mdash; <b>ışık yansıması</b> seni takip ediyor</span>
+        </div>
+      </section>
 
       <div class="hero-art">
         <div class="frame">
@@ -1119,7 +1160,7 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
           <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg>SHA-256 doğrulaması</li>
         </ul>
         <div class="dl-actions">
-          <a class="btn primary" id="dlLoader" href="https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.exe?v=60" download>
+          <a class="btn primary" id="dlLoader" href="https://swanchanger.swanwings.workers.dev/downloads/SwanChanger.exe?v=61" download>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>
             SwanChanger.exe İndir
           </a>
@@ -1144,14 +1185,14 @@ body .armory .stage-canvas,body .armory .stage-canvas canvas,body .lobby[data-st
       </div>
 
       <div class="dl-card reveal">
-        <div class="kv"><span>Sürüm</span><b id="ver">v60</b></div>
-        <div class="kv"><span>Boyut</span><b>16,7 MB · 16.705.024 bayt</b></div>
+        <div class="kv"><span>Sürüm</span><b id="ver">v61</b></div>
+        <div class="kv"><span>Boyut</span><b>16,7 MB · 16.706.560 bayt</b></div>
         <div class="kv"><span>Platform</span><b>Windows 10 / 11 · x64</b></div>
         <div class="kv"><span>Dosya</span><b>SwanChanger.exe</b></div>
         <div class="kv"><span>Başlatma seçeneği</span><b>-allow_third_party_software</b></div>
         <div class="sha">
           <div class="lbl"><span>Loader SHA-256</span><button class="copy" id="copySha" type="button">Kopyala</button></div>
-          <code>4378e83dd7a984e808adc5b663ead7fcefec25f712fdd3b19efe2b68eb53cc75</code>
+          <code>41ecd03d339eb4ff4a0d00bc08d1766cbe42ef19a4b4f0e728049e7a06c1ef37</code>
         </div>
       </div>
     </div>
@@ -1485,7 +1526,7 @@ $$(".shot").forEach((shot) => {
 });
 
 /* SHA kopyala */
-const SHA = "4378e83dd7a984e808adc5b663ead7fcefec25f712fdd3b19efe2b68eb53cc75";
+const SHA = "41ecd03d339eb4ff4a0d00bc08d1766cbe42ef19a4b4f0e728049e7a06c1ef37";
 $("#copySha").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(SHA);
@@ -1625,6 +1666,9 @@ onAuthStateChanged(auth, (user) => {
 
 <!-- 3D WEAPON STAGE SCRIPT -->
 <script type="module" src="/_astro/WeaponStage.astro_astro_type_script_index_0_lang.DAo8-q84.js"></script>
+
+<!-- OBSIDIAN PRISM (ışık yansımalı cam üçgen) -->
+<script type="module" src="/assets/prism.js?v=1"></script>
 
 <script>
 // SwanChanger Custom Cursor & Ripple System
