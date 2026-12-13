@@ -1,310 +1,1036 @@
-/* SwanChanger — Obsidian Prism
-   Tema ile uyumlu, fareyi (dokunmayı) takip eden ışık yansımalı cam üçgen.
-   - WebGL fragment shader: yuvarlatılmış üçgen SDF, kırılma (dispersiyon),
-     Fresnel kenar parlaması, speküler ışık ve gökkuşağı ışık huzmesi.
-   - DOM katmanı: logo (aynak + ayna yansıma) ve SWANCHANGER yazısı (ışık süpürmeli).
-   WebGL yoksa CSS yedeğine düşer; sayfa bozulmaz.                          */
-(() => {
-  'use strict';
+/* ═══════════════════════════════════════════════════════════════════════
+   SwanChanger — Obsidian Prism
+   ---------------------------------------------------------------------------
+   Hero'daki cam prizma vitrini:
+     · 2B katman  : ışık huzmesi + üçgen içinde/sonrası kırılma (dispersiyon)
+                     — 72 dalga boyu, gerçek Snell kırılması, toz zerreleri.
+     · 3B katman  : three.js ile gerçek cam prizma (ExtrudeGeometry + bevel),
+                     içten yansıma (TIR), ortam (stüdyo) yansıması, emilim.
+     · Marka      : kuğu logosu + SWANCHANGER yazısı (fareye göre 3B eğim +
+                     ayna yansıması).
+   Referans: clashgear scan prizması; SwanChanger "Obsidian Purple" temasına
+   uyarlandı (mor stüdyo ışıkları, mor cam emilimi, #0a0812 zemin).
+   WebGL2/three.js yoksa 2B katman tek başına çalışır (sayfa bozulmaz).
+   ═══════════════════════════════════════════════════════════════════════ */
 
-  const host = document.querySelector('[data-prism]');
-  if (!host) return;
+const host = document.querySelector('[data-prism]');
+const canvasGL = host && host.querySelector('[data-prism-canvas]');   // three.js
+const canvas2D = host && host.querySelector('[data-prism-light]');    // ışık katmanı
+const brand = host && host.querySelector('.prism-brand');
+const logo = host && host.querySelector('.prism-logo');
 
-  const canvas = host.querySelector('[data-prism-canvas]');
-  const logo = host.querySelector('.prism-logo');
-  if (!canvas) return;
+if (host && canvasGL && canvas2D) {
+  /* ── küçük 2B vektör yardımcıları ───────────────────────────────────── */
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
+  const add = (a, b, s = 1) => [a[0] + b[0] * s, a[1] + b[1] * s];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1];
+  const norm = (a) => { const l = Math.hypot(a[0], a[1]) || 1; return [a[0] / l, a[1] / l]; };
 
-  const gl = canvas.getContext('webgl', {
-    antialias: true, alpha: false, depth: false, stencil: false,
-    premultipliedAlpha: false, powerPreference: 'high-performance'
-  }) || canvas.getContext('experimental-webgl');
+  /* ── spektrum: dalga boyu (nm) → RGB ─────────────────────────────────── */
+  function wavelengthToRgb(nm) {
+    let r = 0, g = 0, b = 0;
+    if (nm < 440) { r = -(nm - 440) / 60; b = 1; }
+    else if (nm < 490) { g = (nm - 440) / 50; b = 1; }
+    else if (nm < 510) { g = 1; b = -(nm - 510) / 20; }
+    else if (nm < 580) { r = (nm - 510) / 70; g = 1; }
+    else if (nm < 645) { r = 1; g = -(nm - 645) / 65; }
+    else { r = 1; }
 
-  if (!gl) { host.classList.add('no-webgl'); return; }
+    const f = nm < 420 ? 0.3 + 0.7 * (nm - 380) / 40
+      : nm > 680 ? 0.3 + 0.7 * (700 - nm) / 20 : 1;
 
-  const VERT = `
-attribute vec2 a_pos;
-void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }`;
-
-  const FRAG = `
-precision highp float;
-
-uniform vec2  u_res;      // canvas boyutu (cihaz pikseli)
-uniform float u_time;     // saniye
-uniform vec2  u_light;    // ışık konumu (cihaz pikseli)
-uniform float u_active;   // imleç alanın içinde mi (0..1)
-
-float hash21(vec2 p){
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-}
-
-/* ── sitenin koyu mor teması: zemin + aksan parıltısı + ince ızgara ── */
-vec3 themeBg(vec2 p){
-  vec3 top = vec3(0.039, 0.031, 0.071);   // #0a0812
-  vec3 bot = vec3(0.059, 0.047, 0.102);   // #0f0c1a
-  vec3 c = mix(top, bot, clamp(p.y * 0.5 + 0.5, 0.0, 1.0));
-
-  float g = exp(-2.05 * length(p - vec2(0.42, 0.24)));
-  c += vec3(0.486, 0.227, 0.929) * g * 0.34;   // #7c3aed
-
-  float g2 = exp(-2.9 * length(p - vec2(-0.62, -0.42)));
-  c += vec3(0.655, 0.545, 0.980) * g2 * 0.11;  // #a78bfa
-
-  vec2 gp = p * vec2(u_res.x / u_res.y, 1.0) * 9.0;
-  vec2 gf = abs(fract(gp) - 0.5);
-  float line = smoothstep(0.455, 0.5, max(gf.x, gf.y));
-  c += vec3(0.62, 0.52, 0.95) * line * 0.05;
-
-  c += (hash21(gl_FragCoord.xy) - 0.5) * 0.009;   // banding yok
-  return c;
-}
-
-/* ── IQ eşkenar üçgen SDF (negatif = içeride) ── */
-float sdTri(vec2 p, vec2 q){
-  p.x = abs(p.x);
-  vec2 a = p - q * clamp(dot(p, q) / dot(q, q), 0.0, 1.0);
-  vec2 b = p - q * vec2(clamp(p.x / q.x, 0.0, 1.0), 1.0);
-  float s = -sign(q.y);
-  vec2 d = min(vec2(dot(a, a), s * (p.x * q.y - p.y * q.x)),
-               vec2(dot(b, b), s * (p.y - q.y)));
-  return -sqrt(d.x) * sign(d.y);
-}
-
-float triDist(vec2 p, float rot){
-  float c = cos(rot), s = sin(rot);
-  p = mat2(c, -s, s, c) * p;
-  p.y = -p.y + 0.485;                           // üçgeni çevir + canvas ortasına getir
-  return sdTri(p, vec2(0.56, 0.970)) - 0.042;  // köşeleri yuvarlat
-}
-
-vec3 spectrum(float x){
-  return 0.5 + 0.5 * cos(6.28318 * (vec3(0.0, 0.33, 0.67) + x));
-}
-
-void main(){
-  vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / u_res.y;
-  float t = u_time;
-
-  // yavaş salınım + çok hafif dönüş
-  float rot = 0.018 * sin(t * 0.33);
-  vec2 tp = uv - vec2(0.028 * sin(t * 0.21), 0.022 * sin(t * 0.47));
-
-  float d = triDist(tp, rot);
-
-  vec2 lp = (u_light - 0.5 * u_res) / u_res.y;
-
-  vec3 col = themeBg(uv);
-
-  // ── imlecin çevresindeki yumuşak ışık ──
-  float lg = exp(-3.2 * length(uv - lp));
-  col += vec3(0.72, 0.62, 1.0) * lg * 0.20 * u_active;
-
-  // ── ışık huzmesi: imleçten üçgenin merkezine ──
-  vec2 ba = vec2(0.0) - lp;
-  float h = clamp(dot(uv - lp, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
-  float beamDist = length((uv - lp) - ba * h);
-  float beam = smoothstep(0.052, 0.0, beamDist) * u_active;
-  vec3 rainbow = spectrum(h * 0.85 + t * 0.04);
-  col += rainbow * beam * 0.50;
-
-  // ── cam üçgen ──
-  float aa = 1.6 / u_res.y;
-  float inside = smoothstep(aa, -aa, d);
-
-  if (inside > 0.002) {
-    float e = 2.0 / u_res.y;
-    float dx = triDist(tp + vec2(e, 0.0), rot) - d;
-    float dy = triDist(tp + vec2(0.0, e), rot) - d;
-    vec2 n2 = normalize(vec2(dx, dy) + 1e-6);
-
-    float depth = clamp(-d * 1.7, 0.0, 1.0);
-    float bend = 0.085 + 0.30 * depth;
-
-    // kırılma + renk ayrışması (kromatik dispersiyon)
-    vec3 refr;
-    refr.r = themeBg(uv + n2 * bend * 1.07).r;
-    refr.g = themeBg(uv + n2 * bend * 1.00).g;
-    refr.b = themeBg(uv + n2 * bend * 0.93).b;
-
-    // mor tema tonu
-    refr = mix(refr, refr * vec3(1.10, 0.95, 1.28), 0.62);
-
-    // kenar içi karartma (cam kalınlığı)
-    float rimIn = smoothstep(0.0, 0.17, -d);
-    refr *= mix(0.48, 1.0, rimIn);
-
-    vec3 N = normalize(vec3(n2 * 1.55, 0.82));
-    vec3 L = normalize(vec3(lp - uv, 0.55));
-    vec3 V = vec3(0.0, 0.0, 1.0);
-    vec3 H = normalize(L + V);
-    float nh = max(dot(N, H), 0.0);
-    float spec = pow(nh, 130.0);
-    float specWide = pow(nh, 16.0) * 0.22;
-    float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-
-    vec3 glass = refr;
-    glass += vec3(1.0, 0.96, 1.0) * spec * 1.7;
-    glass += vec3(0.76, 0.60, 1.0) * specWide;
-    glass += vec3(0.70, 0.56, 1.0) * fres * 0.50;
-    glass += rainbow * beam * inside * 0.85;
-
-    col = mix(col, glass, inside);
-
-    // parlak kenar çizgisi + dış halka
-    float edge = smoothstep(0.011, 0.0, abs(d));
-    col += vec3(0.80, 0.70, 1.0) * edge * 0.95;
-    float halo = exp(-abs(d) * 24.0);
-    col += vec3(0.42, 0.28, 0.85) * halo * 0.55;
+    return [Math.max(0, r * f), Math.max(0, g * f), Math.max(0, b * f)];
   }
 
-  // üçgenden çıkan ikinci huzme (dispersiyon)
-  vec2 ba2 = lp - vec2(0.0);
-  float h2 = clamp(dot(uv - vec2(0.0), ba2) / max(dot(ba2, ba2), 1e-5), 0.0, 1.0);
-  float outBeam = smoothstep(0.045, 0.0, length((uv - vec2(0.0)) - ba2 * h2)) * u_active;
-  col += spectrum(h2 * 0.85 + t * 0.04 + 0.35) * outBeam * 0.16;
+  const SPECTRUM_N = 72;
+  const NM_MIN = 410, NM_MAX = 695;
+  const wavelengthAt = (i) => NM_MIN + (NM_MAX - NM_MIN) * i / (WAVES - 1);
+  const iorAt = (nm) => 1.2 + 0.1 / Math.pow(nm / 1000, 2);   // kısa dalga = çok kırılır
 
-  // vinyet
-  float vig = smoothstep(1.30, 0.32, length(uv * vec2(0.78, 1.0)));
-  col *= mix(0.52, 1.0, vig);
+  /* zayıf cihazlarda daha az dalga boyu (daha az ışın hesabı) */
+  const WEAK = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
+  const WAVES = WEAK ? 24 : SPECTRUM_N;
+  const FRAME_CAP = WEAK ? 30 : 45;      // saniyede en fazla kare
 
-  gl_FragColor = vec4(col, 1.0);
-}`;
+  /* her dalga boyu için: vivid (dolgu), core (çizgi), weight (parlaklık) */
+  const SPECTRUM = (() => {
+    const raw = Array.from({ length: WAVES }, (_, i) => wavelengthToRgb(wavelengthAt(i)));
+    const total = raw.reduce((s, c) => [s[0] + c[0], s[1] + c[1], s[2] + c[2]], [0, 0, 0]);
+    return raw.map((c) => {
+      const n = [c[0] / total[0], c[1] / total[1], c[2] / total[2]];
+      const w = Math.max(n[0], n[1], n[2]) || 1e-6;
+      return {
+        vivid: n.map((v) => Math.round(Math.min(1, v * 1.15) * 255)),
+        core: n.map((v) => Math.round(v / w * 255)),
+        weight: w
+      };
+    });
+  })();
 
-  function compile(type, src) {
-    const sh = gl.createShader(type);
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      console.error('[prism] shader derleme hatası:', gl.getShaderInfoLog(sh));
-      gl.deleteShader(sh);
-      return null;
+  /* ── 2B üçgen (ışık katmanı için) ───────────────────────────────────── */
+  function makeTriangle(cx, cy, size) {
+    const r = size / Math.sqrt(3);
+    const top = [cx, cy - r];
+    const right = [cx + size / 2, cy + r / 2];
+    const left = [cx - size / 2, cy + r / 2];
+    const pts = [top, right, left];
+
+    const normals = [[top, right], [right, left], [left, top]].map(([a, b]) => {
+      const edge = sub(b, a);
+      let n = norm([edge[1], -edge[0]]);
+      const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      /* normal merkezden dışarı bakmalı */
+      if (dot(n, sub(mid, [cx, cy])) < 0) n = [-n[0], -n[1]];
+      return n;
+    });
+
+    return { pts, normals, S: size, cx, cy };
+  }
+
+  const edgeOf = (tri, i) => [tri.pts[i], tri.pts[(i + 1) % 3]];
+
+  /* ışın–üçgen kesişimi: en yakın yüzü bulur */
+  function intersect(tri, origin, dir, skip) {
+    let best = null;
+    for (let i = 0; i < 3; i++) {
+      if (i === skip) continue;
+      const [a, b] = edgeOf(tri, i);
+      const e = sub(b, a);
+      const den = dir[0] * e[1] - dir[1] * e[0];
+      if (Math.abs(den) < 1e-9) continue;
+      const ao = sub(a, origin);
+      const t = (ao[0] * e[1] - ao[1] * e[0]) / den;
+      const s = (ao[0] * dir[1] - ao[1] * dir[0]) / den;
+      if (t > 1e-4 && s >= 0 && s <= 1 && (!best || t < best.t)) {
+        best = { k: i, t, p: add(origin, dir, t) };
+      }
     }
-    return sh;
+    return best;
   }
 
-  const vs = compile(gl.VERTEX_SHADER, VERT);
-  const fs = compile(gl.FRAGMENT_SHADER, FRAG);
-  if (!vs || !fs) { host.classList.add('no-webgl'); return; }
+  /* ışını üçgenin içinden/üzerinden geçirir: kırılma + yansıma + TIR */
+  function traceRay(tri, origin, dir, ior, intensity) {
+    const waves = [];
 
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    console.error('[prism] program link hatası:', gl.getProgramInfoLog(prog));
+    const walk = (o, d, s, inside, key, segs, entryEdge, depth) => {
+      const hit = intersect(tri, o, d, entryEdge);
+
+      if (!hit) {                                   // üçgenden kaçtı → dış segment
+        waves.push({ key: key || 'miss', segs: [...segs, { a: o, b: add(o, d, intensity), e: s, inside, out: true }] });
+        return;
+      }
+
+      const seg = { a: o, b: hit.p, e: s, inside, out: false };
+      const stack = [...segs, seg];
+
+      if (depth >= 7) { waves.push({ key, segs: stack }); return; }
+
+      const face = tri.normals[hit.k];
+      const n = inside ? [-face[0], -face[1]] : face;
+      const n1 = inside ? ior : 1;
+      const n2 = inside ? 1 : ior;
+      const eta = n1 / n2;
+      const cosI = -dot(n, d);
+      const k = 1 - eta * eta * (1 - cosI * cosI);
+
+      if (k < 0) {                                  // tam iç yansıma
+        walk(hit.p, norm(add(d, n, 2 * cosI)), s, inside, `${key}R${hit.k}`, stack, hit.k, depth + 1);
+        return;
+      }
+
+      const refr = norm(add([d[0] * eta, d[1] * eta], n, eta * cosI - Math.sqrt(k)));
+      const refl = norm(add(d, n, 2 * cosI));
+
+      /* Fresnel: s- ve p-polarizasyon yansıma genlikleri */
+      const root = Math.sqrt(k);
+      const rs = (n1 * cosI - n2 * root) / (n1 * cosI + n2 * root);
+      const rp = (n1 * root - n2 * cosI) / (n1 * root + n2 * cosI);
+      const reflect = (rs * rs + rp * rp) / 2;
+
+      if (s * (1 - reflect) > 0.08)                // kırılan ışık
+        walk(hit.p, refr, s * (1 - reflect), !inside, `${key}T${hit.k}`, stack, hit.k, depth + 1);
+      if (s * reflect > 0.12)                      // yansıyan ışık
+        walk(hit.p, refl, s * reflect, inside, `${key}R${hit.k}`, stack, hit.k, depth + 1);
+    };
+
+    walk(origin, dir, 1, false, '', [], -1, 0);
+    return waves;
+  }
+
+  /* ışık huzmesi: imleç yönüne göre üçgenin kenarına düşen giriş noktası */
+  function beamSetup(tri, mouseX, mouseY, length) {
+    const angle = (mouseY < 0.5
+      ? -35 + mouseY / 0.5 * 95
+      : 60 + 15 * ((mouseY - 0.5) / 0.5)) * Math.PI / 180;
+
+    const inward = [-tri.normals[0][0], -tri.normals[0][1]];
+    const dir = norm([
+      inward[0] * Math.cos(angle) - inward[1] * Math.sin(angle),
+      inward[0] * Math.sin(angle) + inward[1] * Math.cos(angle)
+    ]);
+
+    const [a, b] = edgeOf(tri, 0);
+    const t = 0.08 + 0.84 * mouseX;
+    const entry = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+
+    return { src: add(entry, dir, -length), dir, entry };
+  }
+
+  /* ── ışık katmanının çizimi ─────────────────────────────────────────── */
+  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, a))})`;
+
+  function segmentGradient(ctx, from, to, color, alpha) {
+    const g = ctx.createLinearGradient(from[0], from[1], to[0], to[1]);
+    g.addColorStop(0, rgba(color, alpha));
+    g.addColorStop(0.3, rgba(color, alpha * 0.75));
+    g.addColorStop(0.7, rgba(color, alpha * 0.25));
+    g.addColorStop(1, rgba(color, 0));
+    return g;
+  }
+
+  function drawLight(ctx, state) {
+    const { waves, tri, src, entry, motes, time, scale, mobile, map } = state;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const s0 = map(src), e0 = map(entry);
+    const w = mobile ? 0.8 : 1;
+
+    /* ışık huzmesi: geniş parıltı + parlak çekirdek */
+    ctx.strokeStyle = 'rgba(255,255,255,0.30)';
+    ctx.lineWidth = 12 * w * scale;
+    ctx.beginPath(); ctx.moveTo(s0[0], s0[1]); ctx.lineTo(e0[0], e0[1]); ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(255,255,255,1)';
+    ctx.lineWidth = 4.5 * w * scale;
+    ctx.beginPath(); ctx.moveTo(s0[0], s0[1]); ctx.lineTo(e0[0], e0[1]); ctx.stroke();
+
+    /* huzme boyunca uçuşan toz zerreleri */
+    const dx = src[0] - entry[0], dy = src[1] - entry[1];
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len, ny = dx / len;
+
+    for (const m of motes) {
+      const d = m.t * Math.min(len, 900);
+      const spread = 4 + m.t * 70;
+      const p = map([entry[0] + dx / len * d + nx * m.off * spread,
+                     entry[1] + dy / len * d + ny * m.off * spread]);
+      ctx.fillStyle = `rgba(255,255,255,${(0.3 + 0.7 * (0.5 + 0.5 * Math.sin(time * 2.2 + m.phase))) * 0.75})`;
+      ctx.beginPath(); ctx.arc(p[0], p[1], m.r * scale, 0, Math.PI * 2); ctx.fill();
+    }
+
+    /* kırılma dalgaları: aynı "key"teki dalgalar bir şerit oluşturur
+       (waves[dalga boyu][dalga] → {key, segs[]}) */
+    const groups = new Map();
+    waves.forEach((list, i) => {
+      for (const wave of list) {
+        let bucket = groups.get(wave.key);
+        if (!bucket) { bucket = new Array(WAVES); groups.set(wave.key, bucket); }
+        bucket[i] = bucket[i] || wave;
+      }
+    });
+
+    for (const list of groups.values()) {
+      const depth = list.reduce((m, item) => Math.max(m, item ? item.segs.length : 0), 0);
+
+      for (let layer = 1; layer < depth; layer++) {
+        /* şerit dolgusu */
+        for (let i = 0; i < WAVES - 1; i++) {
+          const a = list[i] && list[i].segs[layer];
+          const b = list[i + 1] && list[i + 1].segs[layer];
+          if (!a || !b) continue;
+
+          const pa = map(a.a), pb = map(a.b), pc = map(b.b), pd = map(b.a);
+          const alpha = ((a.e + b.e) / 2) * (a.inside ? 0.5 : 0.78);
+          const color = SPECTRUM[i].vivid;
+
+          ctx.fillStyle = a.out ? segmentGradient(ctx, pa, pb, color, alpha) : rgba(color, alpha);
+          ctx.beginPath();
+          ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]);
+          ctx.lineTo(pc[0], pc[1]); ctx.lineTo(pd[0], pd[1]);
+          ctx.closePath(); ctx.fill();
+        }
+
+        /* şerit çizgisi (spektrumun saf rengi) */
+        for (let i = 0; i < WAVES; i++) {
+          const seg = list[i] && list[i].segs[layer];
+          if (!seg) continue;
+          const pa = map(seg.a), pb = map(seg.b);
+          const spec = SPECTRUM[i];
+          const alpha = spec.weight * seg.e * 2.2;
+
+          ctx.strokeStyle = seg.out ? segmentGradient(ctx, pa, pb, spec.core, alpha) : rgba(spec.core, alpha);
+          ctx.lineWidth = (seg.inside ? 4 : 3.4) * scale;
+          ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
+        }
+      }
+    }
+
+    /* giriş noktasında parlama */
+    const mid = waves[Math.floor(WAVES / 2)] || [];
+    const seen = new Set();
+    for (const wave of mid) {
+      for (const seg of wave.segs) {
+        if (seg.out) continue;
+        const p = seg.b;
+        const key = `${Math.round(p[0])},${Math.round(p[1])}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        let bestEdge = 0, bestDist = Infinity;
+        for (let i = 0; i < 3; i++) {
+          const [a, b] = edgeOf(tri, i);
+          const ex = b[0] - a[0], ey = b[1] - a[1];
+          const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / (ex * ex + ey * ey)));
+          const d = Math.hypot(a[0] + ex * t - p[0], a[1] + ey * t - p[1]);
+          if (d < bestDist) { bestDist = d; bestEdge = i; }
+        }
+
+        const [ea, eb] = edgeOf(tri, bestEdge);
+        const pa = map(p), eaPx = map(ea), ebPx = map(eb);
+        const glow = ctx.createRadialGradient(pa[0], pa[1], 0, pa[0], pa[1], 0.2 * tri.S * scale);
+        glow.addColorStop(0, 'rgba(255,255,255,0.9)');
+        glow.addColorStop(1, 'rgba(255,255,255,0)');
+
+        ctx.strokeStyle = glow;
+        ctx.lineWidth = 2 * scale;
+        ctx.beginPath(); ctx.moveTo(eaPx[0], eaPx[1]); ctx.lineTo(ebPx[0], ebPx[1]); ctx.stroke();
+
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(pa[0], pa[1], 2.6 * scale, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  /* ── parıltı (bloom): ışık katmanını üç kademe bulanıklaştır ───────── */
+  const bloomCanvases = [];
+  let canBlur = null;
+
+  function detectBlur(ctx) {
+    if (canBlur === null) {
+      ctx.filter = 'blur(2px)';
+      canBlur = ctx.filter === 'blur(2px)';
+      ctx.filter = 'none';
+    }
+    return canBlur;
+  }
+
+  function drawBloom(ctx, src, scale) {
+    const w = ctx.canvas.width, h = ctx.canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'lighter';
+
+    const layers = [[34, 0.6, 16], [12, 0.9, 6], [3.2, 1, 2]];
+
+    if (detectBlur(ctx)) {
+      for (const [blur, alpha, ] of layers) {
+        ctx.filter = `blur(${blur * scale}px)`;
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(src, 0, 0);
+      }
+      ctx.filter = 'none';
+    } else {
+      layers.forEach(([, alpha, div], i) => {
+        let small = bloomCanvases[i];
+        if (!small) { small = document.createElement('canvas'); bloomCanvases[i] = small; }
+        const sw = Math.max(1, Math.round(w / div));
+        const sh = Math.max(1, Math.round(h / div));
+        if (small.width !== sw || small.height !== sh) { small.width = sw; small.height = sh; }
+        const sctx = small.getContext('2d');
+        sctx.clearRect(0, 0, sw, sh);
+        sctx.imageSmoothingEnabled = true;
+        sctx.drawImage(src, 0, 0, sw, sh);
+        ctx.imageSmoothingEnabled = true;
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(small, 0, 0, w, h);
+      });
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  /* ── three.js parçası (dinamik import: yüklenemezse 2B yedeğe düşer) ── */
+  let THREE = null;
+  try {
+    THREE = await import('/assets/three.module.js');
+  } catch (err) {
+    console.warn('[prism] three.js yüklenemedi, 2B katman kullanılacak:', err);
+  }
+
+  const {
+    E: Shape, M: WebGLRenderer, O: Vector2, T: ShaderMaterial,
+    _: OrthographicCamera, c: UnsignedByteType, f: RepeatWrapping,
+    g: Mesh, h: Matrix4, j: WebGLRenderTarget, k: Vector3,
+    o: ExtrudeGeometry, r: CanvasTexture, v: PerspectiveCamera,
+    w: Group, y: PlaneGeometry
+  } = THREE || {};
+
+  /* ── shader'lar ──────────────────────────────────────────────────────── */
+  const SHADER_HELPERS = `
+    vec3 srgbToLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+    vec3 linearToSrgb(vec3 c) { c = max(c, 0.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+    float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+    float panel(vec3 d, vec3 c, vec2 size, float feather) {
+      float k = dot(d, c);
+      if (k <= 0.0) return 0.0;
+      vec3 t = normalize(cross(abs(c.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0), c));
+      vec3 b = cross(c, t);
+      vec2 uv = vec2(dot(d, t), dot(d, b)) / k;
+      vec2 q = abs(uv) - size * 0.5;
+      float dist = max(q.x, q.y);
+      return 1.0 - smoothstep(-feather, feather, dist);
+    }
+    /* Obsidian stüdyo: koyu oda, mor-menenşe yumuşak kutular, açık zemin */
+    vec3 studio(vec3 d) {
+      d = normalize(d);
+      vec3 c = vec3(0.010);
+      c = mix(c, vec3(0.016), smoothstep(0.0, -0.6, d.y));
+      c *= mix(1.0, 0.6, smoothstep(0.0, -1.0, d.z));
+      /* sol softbox — hafif menekşe */
+      c += panel(d, normalize(vec3(-0.82, 0.08, 0.57)), vec2(1.35, 1.1), 0.22) * vec3(0.86, 0.78, 1.0) * 0.013;
+      /* zemin — ılık */
+      c += panel(d, normalize(vec3(0.0, -0.707, 0.707)), vec2(0.38, 0.62), 0.18) * vec3(1.0, 0.97, 0.91) * 0.22;
+      /* arka kenar — mavi-mor parlaklık */
+      c += panel(d, normalize(vec3(0.612, 0.354, 0.707)), vec2(0.5, 0.16), 0.035) * vec3(0.74, 0.80, 1.0) * 20.0;
+      /* obsidian mor ambient */
+      c += vec3(0.486, 0.227, 0.929) * 0.004;
+      c = c / (1.0 + c);
+      c = pow(c, vec3(1.0 / 2.2));
+      return srgbToLinear(c) * 2.3;
+    }`;
+
+  const SHADER_PLANES = `
+    uniform vec4 uPlanes[5]; // xyz: dış normal, w: düzlem ofseti
+    float exitPlane(vec3 p, vec3 dir, int skip, out int which) {
+      float best = 1e9; which = -1;
+      for (int i = 0; i < 5; i++) {
+        if (i == skip) continue;
+        float den = dot(uPlanes[i].xyz, dir);
+        if (den > 1e-4) {
+          float t = (uPlanes[i].w - dot(uPlanes[i].xyz, p)) / den;
+          if (t > 0.01 && t < best) { best = t; which = i; }
+        }
+      }
+      return best;
+    }`;
+
+  const VERTEX_PRISM = `
+    varying vec3 vWorld;
+    varying vec3 vNormal;
+    void main() {
+      vec4 w = modelMatrix * vec4(position, 1.0);
+      vWorld = w.xyz;
+      vNormal = normalize(mat3(modelMatrix) * normal);
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`;
+
+  /* arka yüzler: içten yansıma + stüdyo ortamı */
+  const FRAGMENT_BACK = `
+    uniform float uIor;
+    uniform float uF0;
+    uniform float uRefl;
+    varying vec3 vWorld;
+    varying vec3 vNormal;
+    ${SHADER_HELPERS}
+    ${SHADER_PLANES}
+    void main() {
+      vec3 V = normalize(vWorld - cameraPosition);
+      vec3 N = normalize(vNormal);
+      vec3 dir = V;
+      vec3 p = vWorld;
+      vec3 nIn = -N;
+      int skip = -1;
+      float w = 1.0;
+      vec3 col = vec3(0.0);
+      bool escaped = false;
+      for (int b = 0; b < 3; b++) {
+        vec3 t = refract(dir, nIn, uIor);
+        float cosi = clamp(dot(-dir, nIn), 0.0, 1.0);
+        float F = uF0 + (1.0 - uF0) * pow(1.0 - cosi, 5.0);
+        if (dot(t, t) > 0.0) {
+          col += studio(t) * (1.0 - F);
+          w = F;
+          escaped = true;
+          break;
+        }
+        dir = reflect(dir, nIn);
+        int which;
+        float d = exitPlane(p, dir, skip, which);
+        if (which < 0) break;
+        p += dir * d;
+        nIn = -uPlanes[which].xyz;
+        skip = which;
+      }
+      float weight = escaped ? w : 1.0;
+      gl_FragColor = vec4(col * uRefl * weight, weight * 0.5);
+    }`;
+
+  /* ön yüzler: arka planın kırılması + emilim + yansıma */
+  const FRAGMENT_FRONT = `
+    uniform sampler2D tScene;
+    uniform mat4 uViewProj;
+    uniform float uIor;
+    uniform float uF0;
+    uniform float uRefl;
+    uniform vec3 uAbsorb;
+    varying vec3 vWorld;
+    varying vec3 vNormal;
+    ${SHADER_HELPERS}
+    ${SHADER_PLANES}
+    void main() {
+      vec3 V = normalize(vWorld - cameraPosition);
+      vec3 N = normalize(vNormal);
+      float facing = clamp(dot(-V, N), 0.0, 1.0);
+      float F = uF0 + (1.0 - uF0) * pow(1.0 - facing, 5.0);
+      vec3 env = studio(reflect(V, N));
+      vec3 T = refract(V, N, 1.0 / uIor);
+      if (dot(T, T) == 0.0) T = reflect(V, N);
+      int which;
+      float dist = exitPlane(vWorld, T, -1, which);
+      if (which < 0) dist = 0.0;
+      vec3 exitP = vWorld + T * dist;
+      vec4 clip = uViewProj * vec4(exitP, 1.0);
+      vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+      vec3 trans = texture2D(tScene, clamp(uv, 0.001, 0.999)).rgb * exp(-uAbsorb * dist);
+      vec3 col = trans * (1.0 - F) + env * uRefl * F;
+      col += smoothstep(0.5, 0.82, lum(env)) * clamp(uRefl * 0.4, 0.0, 0.7) * (0.65 + 0.35 * pow(1.0 - facing, 1.5));
+      vec3 over = max(col - 0.8, 0.0);
+      col = min(col, 0.8) + over / (1.0 + over * 5.0);
+      gl_FragColor = vec4(linearToSrgb(col), 1.0);
+    }`;
+
+  const VERTEX_QUAD = `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+
+  /* ışık katmanının ekrana bindirilmesi (screen blend) */
+  const FRAGMENT_LIGHT = `
+    uniform sampler2D tLight; uniform vec3 uBg; varying vec2 vUv;
+    ${SHADER_HELPERS}
+    void main() {
+      vec4 L = texture2D(tLight, vUv);
+      vec3 s = 1.0 - (1.0 - uBg) * (1.0 - L.rgb * L.a);
+      gl_FragColor = vec4(srgbToLinear(s), 1.0);
+    }`;
+
+  const FRAGMENT_SCENE = `
+    uniform sampler2D tScene; varying vec2 vUv;
+    ${SHADER_HELPERS}
+    void main() { gl_FragColor = vec4(linearToSrgb(texture2D(tScene, vUv).rgb), 1.0); }`;
+
+  /* ── geometri: yuvarlatılmış üçgen prizma ───────────────────────────── */
+  function mergeVertices(geometry, tolerance = 1e-4) {
+    tolerance = Math.max(tolerance, Number.EPSILON);
+    const hash = {};
+    const index = geometry.getIndex();
+    const position = geometry.getAttribute('position');
+    const count = index ? index.count : position.count;
+    const names = Object.keys(geometry.attributes);
+    const copies = {};
+    const morphs = {};
+    const out = [];
+    const getters = ['getX', 'getY', 'getZ', 'getW'];
+    const setters = ['setX', 'setY', 'setZ', 'setW'];
+
+    for (const name of names) {
+      const attr = geometry.attributes[name];
+      copies[name] = new attr.constructor(new attr.array.constructor(attr.count * attr.itemSize), attr.itemSize, attr.normalized);
+      const morph = geometry.morphAttributes[name];
+      if (morph) {
+        morphs[name] = morphs[name] || [];
+        morph.forEach((m, i) => {
+          const data = new m.array.constructor(m.count * m.itemSize);
+          morphs[name][i] = new m.constructor(data, m.itemSize, m.normalized);
+        });
+      }
+    }
+
+    const precision = tolerance * 0.5;
+    const multiplier = 10 ** Math.log10(1 / tolerance);
+    const offset = precision * multiplier;
+
+    for (let i = 0; i < count; i++) {
+      const vi = index ? index.getX(i) : i;
+      let key = '';
+      for (const name of names) {
+        const attr = geometry.attributes[name];
+        for (let c = 0; c < attr.itemSize; c++) {
+          key += `${Math.round(attr[getters[c]](vi) * multiplier + offset)},`;
+        }
+      }
+
+      if (key in hash) {
+        out.push(hash[key]);
+      } else {
+        for (const name of names) {
+          const attr = geometry.attributes[name];
+          const copy = copies[name];
+          const morph = geometry.morphAttributes[name];
+          const morphCopy = morphs[name];
+          for (let c = 0; c < attr.itemSize; c++) {
+            const g = getters[c], s = setters[c];
+            copy[s](vi, attr[g](vi));
+            if (morph) for (let m = 0; m < morph.length; m++) morphCopy[m][s](vi, morph[m][g](vi));
+          }
+        }
+        hash[key] = out.length;
+        out.push(out.length);
+        out.length;
+      }
+    }
+
+    const merged = geometry.clone();
+    for (const name of names) {
+      const attr = copies[name];
+      merged.setAttribute(name, new attr.constructor(attr.array.slice(0, out.length * attr.itemSize), attr.itemSize, attr.normalized));
+      if (name in morphs) {
+        merged.morphAttributes[name] = [];
+        morphs[name].forEach((m, i) => {
+          const data = m.array.slice(0, out.length * m.itemSize);
+          merged.morphAttributes[name][i] = new m.constructor(data, m.itemSize, m.normalized);
+        });
+      }
+    }
+    merged.setIndex(out);
+    return merged;
+  }
+
+  function buildPrism(size) {
+    const depth = size * 0.3 / 0.57;
+    const bevel = Math.max(1.5, size * 0.008 / 0.57);
+    const radius = 2 * (size / (2 * Math.sqrt(3)) - bevel);
+
+    const shape = new Shape();
+    const pts = [0, 1, 2].map((i) => {
+      const a = Math.PI / 2 + i * 2 * Math.PI / 3;
+      return new Vector2(Math.cos(a) * radius, Math.sin(a) * radius);
+    });
+
+    const bevelSize = bevel * 2;
+    pts.forEach((p, i) => {
+      const next = pts[(i + 2) % 3];
+      const prev = pts[(i + 1) % 3];
+      const a = p.clone().add(next.clone().sub(p).setLength(bevelSize * 1.7));
+      const b = p.clone().add(prev.clone().sub(p).setLength(bevelSize * 1.7));
+      if (i === 0) shape.moveTo(a.x, a.y); else shape.lineTo(a.x, a.y);
+      shape.quadraticCurveTo(p.x, p.y, b.x, b.y);
+    });
+    shape.closePath();
+
+    let geo = new ExtrudeGeometry(shape, {
+      depth: depth - 2 * bevel,
+      bevelEnabled: true,
+      bevelThickness: bevel,
+      bevelSize: bevel,
+      bevelSegments: 4,
+      curveSegments: 4,
+      steps: 1
+    });
+    geo.translate(0, 0, -(depth - 2 * bevel) / 2);
+    geo.deleteAttribute('normal');
+    geo.deleteAttribute('uv');
+    geo = mergeVertices(geo, 0.001);
+    geo.computeVertexNormals();
+
+    /* analitik düzlemler: 3 kenar + 2 kapak (normal, ofset) */
+    const inradius = size / (2 * Math.sqrt(3));
+    const nx = Math.cos(Math.PI / 6), ny = Math.sin(Math.PI / 6);
+    const planes = new Float32Array([
+      nx, ny, 0, inradius,
+      0, -1, 0, inradius,
+      -nx, ny, 0, inradius,
+      0, 0, 1, depth / 2,
+      0, 0, -1, depth / 2
+    ]);
+
+    return { geo, planes, depth };
+  }
+
+  /* ── 3B sahne ────────────────────────────────────────────────────────── */
+  function createScene(lightCanvas, glCanvas, bg) {
+    const renderer = new WebGLRenderer({ canvas: glCanvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+    renderer.autoClear = false;
+    renderer.toneMapping = 0;
+
+    const camera = new PerspectiveCamera(48, 1, 1, 1e4);
+    const lightTexture = new CanvasTexture(lightCanvas);
+    lightTexture.colorSpace = '';
+    lightTexture.minFilter = RepeatWrapping;
+    lightTexture.generateMipmaps = false;
+
+    const target = new WebGLRenderTarget(2, 2, { type: UnsignedByteType, depthBuffer: true });
+
+    const quad = new PlaneGeometry(2, 2);
+    const quadCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    const lightMaterial = new ShaderMaterial({
+      vertexShader: VERTEX_QUAD,
+      fragmentShader: FRAGMENT_LIGHT,
+      uniforms: { tLight: { value: lightTexture }, uBg: { value: new Vector3(bg[0], bg[1], bg[2]) } },
+      depthTest: false,
+      depthWrite: false
+    });
+
+    const sceneMaterial = new ShaderMaterial({
+      vertexShader: VERTEX_QUAD,
+      fragmentShader: FRAGMENT_SCENE,
+      uniforms: { tScene: { value: target.texture } },
+      depthTest: false,
+      depthWrite: false
+    });
+
+    const lightGroup = new Group(); lightGroup.add(new Mesh(quad, lightMaterial));
+    const sceneGroup = new Group(); sceneGroup.add(new Mesh(quad, sceneMaterial));
+
+    const f0 = Math.pow(0.645 / 2.645, 2);
+    const baseUniforms = () => ({
+      uIor: { value: 1.645 },
+      uF0: { value: f0 },
+      uRefl: { value: 2.75 },
+      uPlanes: { value: new Float32Array(20) }
+    });
+
+    const backMaterial = new ShaderMaterial({
+      vertexShader: VERTEX_PRISM,
+      fragmentShader: FRAGMENT_BACK,
+      uniforms: baseUniforms(),
+      side: 1, transparent: true, depthWrite: false,
+      blending: 5, blendSrc: 201, blendDst: 205
+    });
+
+    const frontMaterial = new ShaderMaterial({
+      vertexShader: VERTEX_PRISM,
+      fragmentShader: FRAGMENT_FRONT,
+      side: 0,
+      uniforms: {
+        ...baseUniforms(),
+        tScene: { value: target.texture },
+        uViewProj: { value: new Matrix4() },
+        uAbsorb: { value: new Vector3(0.78, 0.62, 1.0) }   // mor cam: yeşil/sarı soğurulur
+      }
+    });
+
+    const backGroup = new Group();
+    const frontGroup = new Group();
+
+    let prism = null;
+    let lastSize = 0;
+
+    function rebuild(size) {
+      if (Math.abs(size - lastSize) < 0.5) return;
+      lastSize = size;
+      if (prism) { prism.geometry.dispose(); backGroup.remove(prism); frontGroup.remove(prism); }
+
+      const built = buildPrism(size);
+      prism = built.geo;
+
+      backMaterial.uniforms.uPlanes.value = built.planes;
+      frontMaterial.uniforms.uPlanes.value = built.planes;
+
+      backGroup.add(new Mesh(prism, backMaterial));
+      frontGroup.add(new Mesh(prism, frontMaterial));
+
+      const absorb = 0.57 / size;
+      frontMaterial.uniforms.uAbsorb.value.set(0.78 * absorb, 0.62 * absorb, 1.0 * absorb);
+    }
+
+    const layout = { W: 1, H: 1, dpr: 1, cx: 0, cy: 0, S: 100 };
+
+    function resize(next) {
+      Object.assign(layout, next);
+      renderer.setPixelRatio(layout.dpr);
+      renderer.setSize(layout.W, layout.H, false);
+      target.setSize(Math.round(layout.W * layout.dpr), Math.round(layout.H * layout.dpr));
+      camera.aspect = layout.W / layout.H;
+      camera.setViewOffset(layout.W, layout.H, layout.W / 2 - layout.cx, layout.H / 2 - layout.cy, layout.W, layout.H);
+      rebuild(layout.S);
+    }
+
+    function place(x, y) {
+      layout.cx = x; layout.cy = y;
+      camera.setViewOffset(layout.W, layout.H, layout.W / 2 - x, layout.H / 2 - y, layout.W, layout.H);
+    }
+
+    function aim(x, y) {
+      const distance = layout.H / 2 / Math.tan(24 * Math.PI / 180);
+      const yaw = x * 3.5 * Math.PI / 180;
+      const pitch = -y * 3.5 * Math.PI / 180;
+      camera.position.set(
+        distance * Math.sin(yaw) * Math.cos(pitch),
+        distance * Math.sin(pitch),
+        distance * Math.cos(yaw) * Math.cos(pitch)
+      );
+      camera.lookAt(0, 0, 0);
+      camera.updateMatrixWorld();
+      camera.updateProjectionMatrix();
+    }
+
+    const tmp = new Vector3();
+    function project(x, y) {
+      tmp.set(x - layout.cx, -(y - layout.cy), 0).project(camera);
+      return [(tmp.x * 0.5 + 0.5) * layout.W, (1 - (tmp.y * 0.5 + 0.5)) * layout.H];
+    }
+
+    function render() {
+      lightTexture.needsUpdate = true;
+      frontMaterial.uniforms.uViewProj.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+
+      renderer.setRenderTarget(target);
+      renderer.setClearColor(0, 1);
+      renderer.clear();
+      renderer.render(lightGroup, quadCamera);
+      renderer.render(backGroup, camera);
+
+      renderer.setRenderTarget(null);
+      renderer.clear();
+      renderer.render(sceneGroup, quadCamera);
+      renderer.clearDepth();
+      renderer.render(frontGroup, camera);
+    }
+
+    function dispose() {
+      if (prism) prism.geometry.dispose();
+      [lightMaterial, sceneMaterial, backMaterial, frontMaterial].forEach((m) => m.dispose());
+      quad.dispose();
+      lightTexture.dispose();
+      target.dispose();
+      renderer.dispose();
+    }
+
+    return { resize, place, aim, project, render, dispose };
+  }
+
+  /* ── WebGL2 var mı? ──────────────────────────────────────────────────── */
+  function hasWebGL2() {
+    try { return !!document.createElement('canvas').getContext('webgl2'); }
+    catch { return false; }
+  }
+
+  const BG = [10 / 255, 8 / 255, 18 / 255];       // #0a0812
+  const force2D = new URLSearchParams(location.search).has('prism2d');
+  const webgl = hasWebGL2() && THREE && !force2D;
+
+  const light = document.createElement('canvas');
+  const lightCtx = light.getContext('2d');
+  const ctx2D = canvas2D.getContext('2d');
+
+  let scene = null;
+  if (webgl) {
+    try {
+      scene = createScene(canvas2D, canvasGL, BG);
+      canvasGL.style.display = 'block';
+      canvas2D.style.display = 'none';
+    } catch (err) {
+      console.warn('[prism] WebGL sahnesi kurulamadı, 2B yedeğe düşülüyor:', err);
+      scene = null;
+    }
+  }
+  if (!scene) {
     host.classList.add('no-webgl');
-    return;
-  }
-  gl.useProgram(prog);
-
-  const buf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-  const aPos = gl.getAttribLocation(prog, 'a_pos');
-  gl.enableVertexAttribArray(aPos);
-  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-
-  const uRes = gl.getUniformLocation(prog, 'u_res');
-  const uTime = gl.getUniformLocation(prog, 'u_time');
-  const uLight = gl.getUniformLocation(prog, 'u_light');
-  const uActive = gl.getUniformLocation(prog, 'u_active');
-
-  let w = 0, h = 0, dpr = 1;
-  function resize() {
-    const r = host.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    // shader pahalı (piksel başına birkaç kez arka plan örneklemesi): çözünürlüğü sınırla
-    const MAX_PIXELS = 1500000;
-    let scale = Math.min(window.devicePixelRatio || 1, 1.5);
-    const wanted = r.width * r.height * scale * scale;
-    if (wanted > MAX_PIXELS) scale *= Math.sqrt(MAX_PIXELS / wanted);
-    dpr = scale;
-    const nw = Math.max(1, Math.round(r.width * dpr));
-    const nh = Math.max(1, Math.round(r.height * dpr));
-    if (nw === w && nh === h) return;
-    w = nw; h = nh;
-    canvas.width = w; canvas.height = h;
-    gl.viewport(0, 0, w, h);
+    canvasGL.style.display = 'none';
+    canvas2D.style.display = 'block';
   }
 
-  const state = {
-    lx: 0.5, ly: 0.4,          // ışık (0..1, alana göre)
-    tx: 0.5, ty: 0.4,
-    active: 0, tActive: 0,
-    tiltX: 0, tiltY: 0,
-    tTiltX: 0, tTiltY: 0
-  };
+  /* ── düzen ───────────────────────────────────────────────────────────── */
+  const layout = { W: 1, H: 1, dpr: 1, cx: 0, cy: 0, S: 100, mobile: false, ldpr: 1 };
 
-  function setPointer(clientX, clientY) {
-    const r = host.getBoundingClientRect();
-    if (!r.width || !r.height) return;
-    state.tx = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
-    state.ty = Math.min(1, Math.max(0, (clientY - r.top) / r.height));
-    state.tActive = 1;
-    state.tTiltY = (state.tx - 0.5) * 26;     // logo 3D eğimi
-    state.tTiltX = -(state.ty - 0.5) * 22;
+  function measure() {
+    const rect = host.getBoundingClientRect();
+    const W = Math.max(1, rect.width);
+    const H = Math.max(1, rect.height);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const mobile = W < 820;
+
+    let S, cx, cy;
+    if (!mobile) {
+      S = Math.min(W * 0.36, H * 0.62);
+      cx = W * 0.68;
+      cy = H * 0.52;
+    } else {
+      const brandBottom = brand ? (brand.getBoundingClientRect().bottom - rect.top) : 0;
+      S = Math.min(W * 0.72, H * 0.4, 400);
+      cx = W / 2;
+      cy = Math.max(brandBottom + 26 + S * 0.62, (brandBottom + 26 + H) / 2);
+    }
+
+    const ldpr = (mobile ? Math.min(dpr, 1.5) : dpr) * 0.5;
+
+    Object.assign(layout, { W, H, dpr, cx, cy, S, mobile, ldpr });
+
+    light.width = Math.round(W * ldpr);
+    light.height = Math.round(H * ldpr);
+    canvas2D.width = Math.round(W * ldpr);
+    canvas2D.height = Math.round(H * ldpr);
+
+    scene?.resize(layout);
   }
 
-  function clearPointer() {
-    state.tActive = 0;
-    state.tTiltX = 0;
-    state.tTiltY = 0;
+  /* ── fare / dokunma takibi ───────────────────────────────────────────── */
+  const pointer = { x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 };
+  const aimState = { x: 0, y: 0, tx: 0, ty: 0 };
+  let lastMove = -Infinity;
+  let drift = { x: 0, y: 0, tilt: 0, pitch: 0, next: 0 };
+  const driftNow = { x: 0, y: 0, bob: 0 };
+
+  function trackPointer(clientX, clientY) {
+    const rect = host.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const ix = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const iy = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    pointer.tx = ix;
+    pointer.ty = iy;
+    if (!layout.mobile) { aimState.tx = ix * 2 - 1; aimState.ty = iy * 2 - 1; }
+    lastMove = performance.now();
   }
 
-  host.addEventListener('pointermove', (e) => setPointer(e.clientX, e.clientY), { passive: true });
-  host.addEventListener('pointerenter', (e) => setPointer(e.clientX, e.clientY), { passive: true });
-  host.addEventListener('pointerleave', clearPointer, { passive: true });
-  host.addEventListener('pointerdown', (e) => setPointer(e.clientX, e.clientY), { passive: true });
+  window.addEventListener('pointermove', (e) => { if (e.isPrimary) trackPointer(e.clientX, e.clientY); }, { passive: true });
+  window.addEventListener('pointerdown', (e) => trackPointer(e.clientX, e.clientY), { passive: true });
+  window.addEventListener('touchmove', (e) => { const t = e.touches[0]; if (t) trackPointer(t.clientX, t.clientY); }, { passive: true });
+  document.documentElement.addEventListener('pointerleave', () => { aimState.tx = 0; aimState.ty = 0; });
 
-  // dokunmatik: ışık otomatik dolaşsın
-  const coarse = window.matchMedia('(pointer: coarse)').matches;
+  /* ── animasyon döngüsü ───────────────────────────────────────────────── */
+  const motes = Array.from({ length: 70 }, () => ({
+    t: Math.random(),
+    off: Math.random() * 2 - 1,
+    speed: 0.02 + Math.random() * 0.05,
+    phase: Math.random() * Math.PI * 2,
+    r: 0.5 + Math.random() * 1.1
+  }));
+
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
   let visible = true;
+  let running = false;
+  let raf = 0;
+  let last = performance.now();
+  let lastDraw = 0;
+
   if ('IntersectionObserver' in window) {
     new IntersectionObserver((entries) => {
       visible = entries.some((e) => e.isIntersecting);
-    }, { threshold: 0.01 }).observe(host);
+      if (visible) start(); else stop();
+    }, { rootMargin: '140px' }).observe(host);
   }
 
-  const start = performance.now();
-  let raf = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') start(); else stop();
+  });
+
+  function stop() {
+    running = false;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  }
+
+  function start() {
+    if (running || !visible || document.visibilityState !== 'visible') return;
+    running = true;
+    last = performance.now();
+    raf = requestAnimationFrame(frame);
+  }
 
   function frame(now) {
+    if (!running) return;
     raf = requestAnimationFrame(frame);
-    if (!visible) return;
 
-    resize();
+    /* kare hızı sınırı: zayıf cihazlarda gereksiz yük yok */
+    if (now - lastDraw < 1000 / FRAME_CAP) return;
+    lastDraw = now;
 
-    const time = (now - start) / 1000;
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
 
-    // otomatik ışık (dokunmatik / imleç yokken)
-    if (coarse || state.active < 0.02) {
-      state.tx = 0.5 + 0.32 * Math.cos(time * 0.42);
-      state.ty = 0.46 + 0.22 * Math.sin(time * 0.31);
-      if (!coarse) state.tActive = 0.85;
+    /* imleç yokken (veya mobilde) prizma kendi kendine dolaşsın */
+    const idle = !reduced && (layout.mobile || now - lastMove > 4000);
+    if (idle) {
+      if (now >= drift.next) {
+        drift.x = (Math.random() * 2 - 1) * layout.S * 0.07;
+        drift.y = (Math.random() * 2 - 1) * layout.S * 0.08;
+        drift.tilt = (Math.random() * 2 - 1) * 0.8;
+        drift.pitch = (Math.random() * 2 - 1) * 0.6;
+        drift.next = now + 2600 + Math.random() * 2600;
+      }
+      if (!layout.mobile) { aimState.tx = drift.tilt; aimState.ty = drift.pitch; }
+    } else {
+      drift.next = 0; drift.x = 0; drift.y = 0;
     }
 
-    const k = 0.12;
-    state.lx += (state.tx - state.lx) * k;
-    state.ly += (state.ty - state.ly) * k;
-    state.active += (state.tActive - state.active) * 0.08;
-    state.tiltX += (state.tTiltX - state.tiltX) * 0.1;
-    state.tiltY += (state.tTiltY - state.tiltY) * 0.1;
+    const ease = 1 - 0.98 ** (dt * 60);
+    driftNow.x += (drift.x - driftNow.x) * ease;
+    driftNow.y += (drift.y - driftNow.y) * ease;
+    driftNow.bob += (+!!idle - driftNow.bob) * ease;
 
+    const smooth = 1 - 0.88 ** (dt * 60);
+    const aimEase = 1 - (1 - (idle ? 0.02 : 0.08)) ** (dt * 60);
+    pointer.x += (pointer.tx - pointer.x) * smooth;
+    pointer.y += (pointer.ty - pointer.y) * smooth;
+    aimState.x += (aimState.tx - aimState.x) * aimEase;
+    aimState.y += (aimState.ty - aimState.y) * aimEase;
+
+    const cx = layout.cx + driftNow.x;
+    const cy = layout.cy + driftNow.y + Math.sin(now / 1000 * 1.15) * layout.S * 0.014 * driftNow.bob;
+
+    scene?.place(cx, cy);
+    scene?.aim(aimState.x, aimState.y);
+
+    const tri = makeTriangle(cx, cy, layout.S);
+    const beamLength = 1.5 * Math.hypot(layout.W, layout.H);
+    const beam = beamSetup(tri, pointer.x, pointer.y, beamLength);
+
+    const waves = [];
+    for (let i = 0; i < WAVES; i++) {
+      waves.push(traceRay(tri, beam.src, beam.dir, iorAt(wavelengthAt(i)), beamLength));
+    }
+
+    for (const m of motes) {
+      m.t -= m.speed * dt * 0.25;
+      if (m.t < 0) { m.t += 1; m.off = Math.random() * 2 - 1; }
+    }
+
+    const scale = layout.ldpr;
+    const map = scene
+      ? (p) => { const s = scene.project(p[0], p[1]); return [s[0] * scale, s[1] * scale]; }
+      : (p) => [p[0] * scale, p[1] * scale];
+
+    lightCtx.clearRect(0, 0, light.width, light.height);
+    drawLight(lightCtx, {
+      waves, tri, src: beam.src, entry: beam.entry, motes,
+      time: now / 1000, scale, mobile: layout.mobile, map
+    });
+
+    drawBloom(ctx2D, light, scale);
+
+    if (scene) {
+      scene.render();
+    } else {
+      /* WebGL yoksa: 2B katman + üçgen konturu */
+      ctx2D.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx2D.lineWidth = 1 * scale;
+      ctx2D.beginPath();
+      for (let i = 0; i < 3; i++) {
+        const [a] = edgeOf(tri, i);
+        const p = map(a);
+        if (i === 0) ctx2D.moveTo(p[0], p[1]); else ctx2D.lineTo(p[0], p[1]);
+      }
+      ctx2D.closePath();
+      ctx2D.stroke();
+    }
+
+    /* marka: logonun 3B eğimi */
     if (logo) {
-      logo.style.setProperty('--rx', state.tiltX.toFixed(2) + 'deg');
-      logo.style.setProperty('--ry', state.tiltY.toFixed(2) + 'deg');
+      logo.style.setProperty('--rx', (-(pointer.y - 0.5) * 20).toFixed(2) + 'deg');
+      logo.style.setProperty('--ry', ((pointer.x - 0.5) * 24).toFixed(2) + 'deg');
     }
-
-    gl.uniform2f(uRes, w, h);
-    gl.uniform1f(uTime, reduced ? 0 : time);
-    gl.uniform2f(uLight, state.lx * w, (1 - state.ly) * h);
-    gl.uniform1f(uActive, state.active);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  raf = requestAnimationFrame(frame);
+  /* ── başlat ──────────────────────────────────────────────────────────── */
+  measure();
+  window.addEventListener('resize', () => { measure(); }, { passive: true });
+  if ('ResizeObserver' in window) new ResizeObserver(() => measure()).observe(host);
+  if (document.fonts?.ready) document.fonts.ready.then(() => measure()).catch(() => {});
 
-  window.addEventListener('resize', resize, { passive: true });
-  window.addEventListener('pagehide', () => cancelAnimationFrame(raf));
-})();
+  start();
+}
